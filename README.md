@@ -1,7 +1,7 @@
 # ValentineUnlock
 
 60 FPS, higher resolutions and a 120 Hz mode for **Red Dead Redemption 2 v1.32** (the PS4
-version) on a jailbroken PS5, with a settings menu and a stats card inside the game.
+version) on a PS5, with a settings menu and a stats card inside the game.
 
 ![The stats card in RDR2 at 1080p in the 120 Hz mode, showing 117 FPS](docs/stats-card.png)
 

@@ -1,5 +1,5 @@
 /* ValentineUnlock - frame rate and resolution for Red Dead Redemption 2 v1.32
- * (PS4) on a jailbroken PS5. Stays loaded: patches every launch, and draws a
+ * (PS4) on a PS5. Stays loaded: patches every launch, and draws a
  * settings menu over the game (R1 + touchpad).
  *
  * The launch itself only gets the small, checked writes in patch.c. The menu

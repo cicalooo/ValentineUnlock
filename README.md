@@ -1,13 +1,13 @@
 # ValentineUnlock
 
-60 FPS, 4K checkerboard, a 120 Hz mode and adaptive triggers for **Red Dead Redemption 2
+An uncapped 120 Hz mode, a 60 FPS mode and adaptive triggers for **Red Dead Redemption 2
 v1.32** (the PS4 version) on a PS5, with a settings menu and a stats card inside the game.
 
 ![The stats card in RDR2 at 1080p in the 120 Hz mode, showing 117 FPS](docs/stats-card.png)
 
 ## Features
 
-- **60 FPS** at 60 Hz or 120 Hz, with or without HDR and VRR.
+- **60 FPS mode** at 60 Hz or 120 Hz, with or without HDR and VRR.
 - **120 Hz mode** without the 60 FPS cap: about 100 to 120 FPS at 1080p in testing. It isn't a
   locked 120.
 - **Resolutions**: 4K checkerboard, 1080p, or the game's own.
@@ -15,7 +15,8 @@ v1.32** (the PS4 version) on a PS5, with a settings menu and a stats card inside
   weapons. Story mode only.
 - **Quicksave** in the menu: saves where you are, in the autosave slot.
 - **In-game menu** on **R1 + touchpad click**. Settings are saved for the next launch.
-- **Stats card**: FPS, 1% low, frame time and graph, CPU, GPU, memory, power and fan.
+- **Stats card**: the time in the game, FPS, 1% low, frame time and graph, CPU, GPU, memory,
+  power and fan.
 - **No timer**: it waits in the background, so start RDR2 whenever and as often as you like.
 - **Launch protection**: if RDR2 closes while starting, the next start uses safer settings.
 - **Nothing permanent**: it only patches memory. The game's files are never changed.
@@ -87,10 +88,10 @@ during step 1, the setting goes back to 60 FPS by itself.
 
 ## Stats
 
-FPS, 1% low (the slowest hundredth of the last 10 seconds), average frame time, CPU load and
-temperature, GPU clock and temperature, the game's memory, the chip's power, the fan, and
-the last 6 seconds of frame times. There's no GPU load: the PS5 doesn't report one to a tool
-like this. `--` means the firmware didn't give a value.
+The time in RDR2's world, FPS, 1% low (the slowest hundredth of the last 10 seconds),
+average frame time, CPU load and temperature, GPU clock and temperature, the game's memory,
+the chip's power, the fan, and the last 6 seconds of frame times. There's no GPU load: the
+PS5 doesn't report one to a tool like this. `--` means the firmware didn't give a value.
 
 ## Titles
 
@@ -102,6 +103,9 @@ Any other version gets a message and is left alone.
 
 `/data/ValentineUnlock/`: `settings.txt` (can be edited; read at each RDR2 start),
 `log.txt`, `log.old.txt` (the run before) and `overlay.log` (the menu loading).
+
+**Something wrong?** Open an [issue](https://github.com/cicalooo/ValentineUnlock/issues) with
+`log.txt`, `log.old.txt`, your firmware and the title ID.
 
 To try the menu without RDR2, set `menu_in_any_game=1` and start any game. The
 game will also react to the buttons, as the input block is only for RDR2.

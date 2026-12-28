@@ -2,8 +2,9 @@
  *
  * The 60fps patch is Jao's 1.32 "Unlock FPS". The resolution sites, their
  * 64-byte contexts and the caves are from armanate/rdr2-60fps-runtime-patcher
- * (GPL-3.0). New here: the cave takes any frame size and turns checkerboard
- * rendering on or off, so the game can also render a full 2560x1440.
+ * (GPL-3.0). New here: the cave turns checkerboard rendering on or off, so
+ * a 4K TV can have 1080p too. Only the game's own two sizes: anything else, and its
+ * Resolution Scale, breaks the picture.
  *
  * Nothing is written unless every byte around every site is the clean 1.32
  * code. SPDX-License-Identifier: GPL-3.0-or-later */
@@ -16,16 +17,12 @@
 
 /* RVAs: address - 0x400000 */
 #define FPS_RVA 0x5453029u    /* cmove esi,eax: the flip rate argument */
-#define SCALE_RVA 0x386846u   /* mov eax,[r12+0x13c]; mov [index],eax */
-#define SCALE_RESUME 0x386854u
 #define SIZE_RVA 0x3865e8u    /* mov rax,[r12+0x1bc]; mov [video],rax */
 #define SIZE_RESUME 0x3865f7u
 #define SNAP_RVA 0x62512eu    /* je: keep the size snapped to a TV mode */
 #define TAIL_RVA 0x7548000u   /* unused zeros at the end of the code */
 #define TAIL_LEN 0x4000u
 #define SIZE_CAVE 0x754bf00u
-#define SCALE_CAVE 0x754bf80u
-#define INDEX_RVA 0x83ec408u  /* the scale index the size function reads */
 #define SIZES_RVA 0x83ec40cu  /* base W,H; scaled W,H; final W,H */
 #define VIDEO_RVA 0x91affa8u  /* video mode W,H */
 
@@ -34,11 +31,6 @@ static const uint8_t FPS_CTX[64] = {
     0x05,0xb2,0xcf,0xd5,0x03,0x8b,0x3d,0xcc,0xd9,0xd6,0x03,0x8d,0x70,0xff,0x85,0xc0,
     0x0f,0x44,0xf0,0xe8,0x2f,0xad,0x70,0x01,0x85,0xc0,0x0f,0x88,0xac,0x10,0x00,0x00,
     0x44,0x8b,0x05,0x68,0xcf,0xd5,0x03,0x44,0x8b,0x0d,0x65,0xcf,0xd5,0x03,0x48,0x8d};
-static const uint8_t SCALE_CTX[64] = {
-    0xe8,0xf5,0x19,0x06,0x01,0x41,0x83,0xbc,0x24,0xa4,0x01,0x00,0x00,0x00,0x8b,0x15,
-    0x4e,0x4e,0x0c,0x08,0xbe,0x01,0x00,0x00,0x00,0x0f,0x94,0x05,0x5a,0xcf,0x3a,0x09,
-    0x41,0x8b,0x84,0x24,0x3c,0x01,0x00,0x00,0x89,0x05,0xb4,0x5b,0x06,0x08,0x41,0x8b,
-    0x84,0x24,0xd4,0x01,0x00,0x00,0x89,0x05,0x6e,0x97,0xe2,0x08,0xb8,0x03,0x00,0x00};
 static const uint8_t SIZE_CTX[64] = {
     0xab,0xe3,0x08,0xff,0x90,0x18,0x01,0x00,0x00,0x84,0xc0,0x74,0x13,0x48,0x8b,0x05,
     0x04,0xab,0xe3,0x08,0x48,0x8d,0x3d,0xfd,0xaa,0xe3,0x08,0x31,0xf6,0xff,0x50,0x48,
@@ -54,7 +46,6 @@ struct site {
     const char *name;
     uint32_t rva, len;
     const uint8_t *ctx;
-    int on;
     uint8_t want[16];
 };
 
@@ -73,8 +64,8 @@ static enum site_state site_read(uint32_t pid, uint64_t base, const struct site 
     return memcmp(cur + CTX_OFF, s->want, s->len) ? SITE_OTHER : SITE_OURS;
 }
 
-static int write_checked(uint32_t pid, uint64_t addr, const uint8_t *data,
-                         uint32_t len, const char *what) {
+int write_checked(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len,
+                  const char *what) {
     uint8_t cur[128];
     int t;
     for (t = 0; t < 3; t++) {
@@ -131,16 +122,6 @@ static uint32_t build_size_cave(uint64_t base, const struct res_mode *m, uint8_t
     return put_rel(out, n, at, base + SIZE_RESUME);
 }
 
-static uint32_t build_scale_cave(uint64_t base, const struct res_mode *m, uint8_t *out) {
-    const uint64_t at = base + SCALE_CAVE;
-    uint32_t n = put_set(out, 0, 0x13c, m->scale);
-    n = put(out, n, "\x41\x8b\x84\x24\x3c\x01\x00\x00", 8); /* mov eax, [r12+0x13c] */
-    n = put(out, n, "\x89\x05", 2);                         /* mov [index], eax */
-    n = put_rel(out, n, at, base + INDEX_RVA);
-    out[n++] = 0xe9;
-    return put_rel(out, n, at, base + SCALE_RESUME);
-}
-
 static void build_jmp(uint64_t base, struct site *s, uint32_t cave) {
     s->want[0] = 0xe9;
     put_rel(s->want, 1, base + s->rva, base + cave);
@@ -154,12 +135,12 @@ int patch_find_base(uint32_t pid, uint64_t *base) {
     int t;
     for (t = 0; t < 300; t++) { /* 3 s: the game may still be loading */
         *base = BASE_DEFAULT;
-        if (!proc_read(pid, *base + SCALE_RVA - CTX_OFF, cur, sizeof(cur)) &&
-            !memcmp(cur, SCALE_CTX, sizeof(cur)))
+        if (!proc_read(pid, *base + SIZE_RVA - CTX_OFF, cur, sizeof(cur)) &&
+            !memcmp(cur, SIZE_CTX, sizeof(cur)))
             return 0;
         if (!proc_base(pid, base) && *base != BASE_DEFAULT &&
-            !proc_read(pid, *base + SCALE_RVA - CTX_OFF, cur, sizeof(cur)) &&
-            !memcmp(cur, SCALE_CTX, sizeof(cur)))
+            !proc_read(pid, *base + SIZE_RVA - CTX_OFF, cur, sizeof(cur)) &&
+            !memcmp(cur, SIZE_CTX, sizeof(cur)))
             return 0;
         sleep_ms(10);
     }
@@ -168,25 +149,22 @@ int patch_find_base(uint32_t pid, uint64_t *base) {
 
 enum patch_rc patch_resolution(uint32_t pid, uint64_t base, const struct res_mode *m) {
     static uint8_t tail[TAIL_LEN];
-    struct site st[3] = {
-        {"mode snap", SNAP_RVA, 2, SNAP_CTX, 1, {0xeb, 0x19}},
-        {"size", SIZE_RVA, 15, SIZE_CTX, 1, {0}},
-        {"scale", SCALE_RVA, 14, SCALE_CTX, m->scale != 0, {0}},
+    struct site st[2] = {
+        {"mode snap", SNAP_RVA, 2, SNAP_CTX, {0xeb, 0x19}},
+        {"size", SIZE_RVA, 15, SIZE_CTX, {0}},
     };
-    uint8_t size_cave[64], scale_cave[64];
-    uint32_t size_len, scale_len, sizes[6], video, i;
+    uint8_t size_cave[64];
+    uint32_t size_len, sizes[6], video, i;
     int clean = 0, same = 1;
 
     if (!m->w)
         return P_OFF;
     build_jmp(base, &st[1], SIZE_CAVE);
-    build_jmp(base, &st[2], SCALE_CAVE);
     size_len = build_size_cave(base, m, size_cave);
-    scale_len = build_scale_cave(base, m, scale_cave);
 
     if (proc_read(pid, base + TAIL_RVA, tail, sizeof(tail)))
         return P_UNREADABLE;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 2; i++) {
         const enum site_state s = site_read(pid, base, &st[i]);
         if (s == SITE_UNREADABLE)
             return P_UNREADABLE;
@@ -195,9 +173,9 @@ enum patch_rc patch_resolution(uint32_t pid, uint64_t base, const struct res_mod
             return P_MISMATCH;
         }
         clean += s == SITE_CLEAN;
-        same &= s == (st[i].on ? SITE_OURS : SITE_CLEAN);
+        same &= s == SITE_OURS;
     }
-    if (clean != 3) {
+    if (clean != 2) {
         same &= !memcmp(tail + (SIZE_CAVE - TAIL_RVA), size_cave, size_len);
         return same ? P_ALREADY : P_LATE;
     }
@@ -211,19 +189,13 @@ enum patch_rc patch_resolution(uint32_t pid, uint64_t base, const struct res_mod
     if (video || !all_zero((const uint8_t *)sizes, sizeof(sizes)))
         return P_LATE;
 
-    /* the caves first, the jumps that reach them last */
-    if (write_checked(pid, base + SIZE_CAVE, size_cave, size_len, "size cave") ||
-        (m->scale &&
-         write_checked(pid, base + SCALE_CAVE, scale_cave, scale_len, "scale cave")))
+    /* the cave first, the jump that reaches it last */
+    if (write_checked(pid, base + SIZE_CAVE, size_cave, size_len, "size cave"))
         return P_FAILED;
-    for (i = 0; i < 3; i++) {
-        if (!st[i].on)
-            continue;
+    for (i = 0; i < 2; i++) {
         if (write_checked(pid, base + st[i].rva, st[i].want, st[i].len, st[i].name)) {
             while (i--) /* never leave half of it in */
-                if (st[i].on)
-                    write_checked(pid, base + st[i].rva, st[i].ctx + CTX_OFF,
-                                  st[i].len, "undo");
+                write_checked(pid, base + st[i].rva, st[i].ctx + CTX_OFF, st[i].len, "undo");
             return P_FAILED;
         }
     }
@@ -231,7 +203,7 @@ enum patch_rc patch_resolution(uint32_t pid, uint64_t base, const struct res_mod
 }
 
 enum patch_rc patch_fps(uint32_t pid, uint64_t base) {
-    const struct site s = {"60 fps", FPS_RVA, 3, FPS_CTX, 1, {0x31, 0xf6, 0x90}};
+    const struct site s = {"60 fps", FPS_RVA, 3, FPS_CTX, {0x31, 0xf6, 0x90}};
     switch (site_read(pid, base, &s)) { /* xor esi,esi; nop */
     case SITE_OURS:
         return P_ALREADY;

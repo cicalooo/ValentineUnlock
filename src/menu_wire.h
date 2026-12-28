@@ -5,14 +5,14 @@
 
 /* raise it when anything here or in the renderer changes: the renderer stays in
  * the system UI until the PS5 restarts, so a newer payload can meet an older one */
-#define VU_PROTOCOL 3
+#define VU_PROTOCOL 7
 #define VU_PORT_SCREEN 47961 /* payload -> renderer */
 #define VU_PORT_PAD 47962    /* renderer -> payload */
 #define VU_MAGIC_SCREEN 0x32435556u
 #define VU_MAGIC_PAD 0x50435556u
 
 /* sizes and places in 4K pixels (3840 wide); the look is FloridaPerf's */
-#define VU_MENU_ROWS 4
+#define VU_MENU_ROWS 6
 #define VU_MENU_TEXTS (2 + 2 * VU_MENU_ROWS + 3)
 #define VU_STATS_TEXTS 20
 #define VU_BARS 48

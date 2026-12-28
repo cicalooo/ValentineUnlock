@@ -15,7 +15,7 @@ CXXFLAGS := -Wall -Wextra -std=c++20 -O2 -march=znver2 -ffunction-sections -fdat
   -DPS5 -DCOMMON_FPS_V121=1 -DCOMMON_FPS_DIAGNOSTIC_SYSCTL_ONLY=1 \
   -Ioverlay/include -Ioverlay -Ioverlay/shsrv -Isrc -I$(B)
 
-C_SRC := main mem ptwalk sensors frames config menu patch gate hz import_slots shellcore
+C_SRC := main mem ptwalk sensors frames config menu patch gate script hz import_slots shellcore
 CXX_SRC := glue shellui_injector shellui_hook_controller stable_shellui_injector remote_call \
   stable_sampler/proc_rw_v960
 OBJS := $(C_SRC:%=$(B)/src/%.o) $(CXX_SRC:%=$(B)/overlay/%.o) \
@@ -25,7 +25,7 @@ $(B)/ValentineUnlock.elf: $(OBJS)
 	$(SDKBIN)/prospero-clang++ -Wl,--gc-sections -o $@ $^ -lkernel_sys -lSceLibcInternal \
 	  -lSceSystemService -lSceNet -lSceUserService
 
-$(B)/src/%.o: src/%.c $(wildcard src/*.h) $(B)/gate_blob.h $(B)/hz_blob.h | sdk
+$(B)/src/%.o: src/%.c $(wildcard src/*.h) $(B)/gate_blob.h $(B)/hz_blob.h $(B)/script_blob.h | sdk
 	@mkdir -p $(@D)
 	$(SDKBIN)/prospero-clang $(CFLAGS) -c -o $@ $<
 $(B)/overlay/%.o: overlay/%.cpp src/menu_wire.h | sdk
@@ -52,7 +52,7 @@ $(B)/panel_png.h: tools/gen.py src/menu_wire.h
 	@mkdir -p $(@D)
 	python3 $< panel $@
 
-# the code gate.c and hz.c put in the game
+# the code gate.c, hz.c and script.c put in the game
 $(B)/%_blob.h: src/%_blob.c src/%_ctl.h src/blob.ld tools/gen.py
 	@mkdir -p $(@D)
 	$(LLVM_CC) -target x86_64-unknown-none-elf $(WARN) -Os -ffreestanding -fpic \
@@ -63,11 +63,15 @@ $(B)/%_blob.h: src/%_blob.c src/%_ctl.h src/blob.ld tools/gen.py
 	$(NM) $(B)/$*_blob.elf > $(B)/$*_blob.nm
 	python3 tools/gen.py blob $* $(B)/$*_blob.bin $(B)/$*_blob.nm $@
 
-test: $(B)/gate_blob.h $(B)/hz_blob.h $(B)/panel_png.h
+$(B)/script_blob.h: src/trigger_data.h
+
+test: $(B)/gate_blob.h $(B)/hz_blob.h $(B)/script_blob.h $(B)/panel_png.h
 	cc $(WARN) -g -fsanitize=undefined -Itests/include -Isrc -I$(B) \
 	  -DSHELLCORE_ELF='"$(B)/fake_shellcore.elf"' -o $(B)/tests tests/tests.c \
 	  src/gate.c src/config.c src/menu.c src/frames.c src/hz.c src/import_slots.c src/shellcore.c
 	$(B)/tests
+	cc $(WARN) -g -pthread -Itests/include -Isrc -o $(B)/mem_test tests/mem_test.c
+	$(B)/mem_test
 	cc $(CFLAGS) -c -o $(B)/ui_menu.o src/menu.c
 	cc $(CFLAGS) -c -o $(B)/ui_config.o src/config.c
 	c++ -std=c++20 -g -w -fsanitize=address,undefined -Ioverlay/include -Ioverlay -Isrc -I$(B) \

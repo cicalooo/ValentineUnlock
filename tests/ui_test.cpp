@@ -205,7 +205,8 @@ void test() {
     const MonoObject* panel = named("id_vu_menu");
     CHECK(panel && near(panel->v.at("X") + panel->v.at("Width"), 1920 - 10 + 6));
     CHECK(near(panel->v.at("Y") + panel->v.at("Height") / 2, 540));
-    check_inside(1920 - 10 - 352, 540 - 96, 352, 192);
+    const float menu_h = (54 + 50 * VU_MENU_ROWS + 130) / 2.0f;
+    check_inside(1920 - 10 - 352, 540 - menu_h / 2, 352, menu_h);
     CHECK(named("id_vu_menu0")->text == "VALENTINEUNLOCK" && named("id_vu_menu0")->v.at("size") == 13);
     const float first = named("id_vu_row")->v.at("Y");
     show(screen(true, false, 2)); /* another row: moved, nothing added */
@@ -302,7 +303,7 @@ void test() {
     g_root_h = 2160;
     show(screen(true, false));
     frames(12);
-    check_inside(3840 - 20 - 704, 1080 - 192, 704, 384);
+    check_inside(3840 - 20 - 704, 1080 - menu_h, 704, 2 * menu_h);
     CHECK(named("id_vu_menu0")->v.at("size") == 26);
     std::puts("renderer tests passed");
 }

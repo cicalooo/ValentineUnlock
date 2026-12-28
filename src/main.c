@@ -29,6 +29,7 @@
 #define LOCK_PORT 47960     /* armanate's patcher holds it too: never both */
 #define PROVEN_SECONDS 45   /* a launch that lives this long has worked */
 #define DRAWING_SECONDS 20  /* before the menu and the gate go in */
+#define EXTRAS_PROVEN_SECONDS 60 /* after script.c's code went in */
 #define UI_PROVEN_SECONDS 120 /* the system UI has run this long with the menu */
 #define DEBUGGER_AUTHID 0x4800000000010003ULL
 
@@ -42,7 +43,9 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct settings g_set;
 static struct status g_st;
 static struct gate g_gate;
+static struct script g_script;
 static uint32_t g_pid; /* the running game; 0 = none */
+static int g_clock = -1; /* script_clock(), once a second */
 static int g_menu_ok;  /* a game is drawing: the menu may be used */
 static int g_hz_ok;    /* SceShellCore lets RDR2 have 120 Hz */
 
@@ -119,6 +122,25 @@ static void send_screen(int fd, const struct vu_screen *s) {
     sendto(fd, s, sizeof(*s), 0, (struct sockaddr *)&sa, sizeof(sa));
 }
 
+/* call with g_mu held, at least every 100 ms */
+static void quicksave(struct menu *m) {
+    const enum save_state was = g_st.save;
+    const int busy = was == SAVE_ASKED || was == SAVE_WAIT || was == SAVE_BUSY;
+    if (m->save && !busy)
+        g_st.save = SAVE_ASKED; /* extras() puts the code for it in the game first */
+    else if (!m->open && !busy)
+        g_st.save = SAVE_NONE; /* the result has been seen */
+    m->save = 0;
+    if (g_st.save == SAVE_ASKED && g_script.ctl)
+        g_st.save = script_save(&g_script);
+    else
+        g_st.save = script_save_poll(&g_script, g_st.save);
+    if (g_st.save != was && g_st.save >= SAVE_DONE)
+        logmsg("quicksave: %s", g_st.save == SAVE_DONE ? "done" : g_st.save == SAVE_MISSION
+                                    ? "not during missions" : g_st.save == SAVE_REFUSED
+                                    ? "the game didn't want to save now" : "failed");
+}
+
 static void *menu_thread(void *arg) {
     struct menu m = {0};
     struct vu_screen screen;
@@ -173,7 +195,9 @@ static void *menu_thread(void *arg) {
                            "work already.");
                     return NULL;
                 }
+                proc_lock();
                 online = overlay_ensure();
+                proc_unlock();
                 loaded = time(NULL);
                 if (online)
                     notify("press R1 + touchpad for the settings.");
@@ -191,6 +215,7 @@ static void *menu_thread(void *arg) {
         else if (n == (ssize_t)sizeof(pad) && pad.magic == VU_MAGIC_PAD &&
                  menu_input(&m, pad.buttons, &g_set))
             save();
+        quicksave(&m);
         block = menu_blocks_game(&m);
         if (!g_gate.ctl)
             blocked = 0;
@@ -204,6 +229,7 @@ static void *menu_thread(void *arg) {
         if (show)
             stats_get(game, &stats); /* asks the console: not under the lock */
         pthread_mutex_lock(&g_mu);
+        stats.clock = g_clock;
         menu_render(&m, &g_set, &g_st, show ? &stats : NULL, &screen);
         pthread_mutex_unlock(&g_mu);
         send_screen(fd, &screen);
@@ -293,7 +319,7 @@ static int patch_launch(const struct game *g, const struct settings *s, int was_
         notify(*hz ? "120 Hz mode is on." : "60 FPS is on. For 120 Hz, restart RDR2.");
     else if (s->fps == 60 || (s->fps && s->safe))
         notify("60 FPS is on.%s", s->safe ? " Safe mode: nothing else is patched." : "");
-    if (m->w && res != P_ON && res != P_ALREADY)
+    if (res != P_OFF && res != P_ON && res != P_ALREADY)
         notify("resolution not changed: %s.", why(res));
     return fps == P_ON || res == P_ON;
 }
@@ -327,6 +353,54 @@ static void allow_120hz(void) {
                "run at 60. The log says why.");
 }
 
+static int g_early; /* launches in a row that ended right after that code went in */
+
+/* puts the code for the triggers and quicksave in the game, the first time either is
+ * asked for. Call with g_mu held; s: what this launch was patched with */
+static void extras(const struct game *g, uint64_t base, const struct settings *s, int sec) {
+    static int tried, since, on, told; /* in this launch; since: it went in */
+    const int allowed = base && s->safe == SAFE_OFF;
+    if (sec == 1)
+        tried = since = on = told = 0;
+    if (allowed && sec >= PROVEN_SECONDS && !tried &&
+        (g_set.triggers || g_st.save == SAVE_ASKED)) {
+        tried = 1;
+        since = sec;
+        g_set.extras_pending = 1; /* on disk first, in case the console goes down */
+        save();
+        if (script_install(&g_script, g->pid, base)) {
+            g_set.extras_pending = 0;
+            save();
+        } else {
+            logmsg("script: installed, triggers %s", g_script.state ? "ready" : "not possible");
+        }
+    }
+    if (g_script.state && on != g_set.triggers && !script_triggers(&g_script, g_set.triggers))
+        on = g_set.triggers;
+    script_report(&g_script);
+    if (tried && !told && ((g_set.triggers && !g_script.state) ||
+                           (g_st.save == SAVE_ASKED && !g_script.ctl))) {
+        told = 1;
+        notify("%s work with this game. The log says why.",
+               g_script.ctl ? "adaptive triggers don't" : "adaptive triggers and quicksave don't");
+    }
+    if (g_set.extras_pending && since && sec - since >= EXTRAS_PROVEN_SECONDS) {
+        g_set.extras_pending = g_early = 0;
+        save();
+    }
+    if (g_st.save == SAVE_ASKED && !g_script.ctl && (!allowed || tried))
+        g_st.save = SAVE_FAILED;
+}
+
+static void failed_extras(int *early) {
+    if (!g_set.extras_pending) /* nothing to save over an edit made meanwhile */
+        return;
+    if (extras_failed(&g_set, early))
+        notify("RDR2 didn't last a minute with the adaptive triggers, so they are off. "
+               "R1 + touchpad to turn them on.");
+    save();
+}
+
 /* stays with the running game until it closes; hz: 120 Hz is patched in */
 static void watch(const struct game *g, uint64_t base, const struct settings *s, int hz) {
     const struct res_mode *m = &RES_MODES[s->safe == SAFE_OFF ? s->res : RES_DEFAULT];
@@ -356,6 +430,7 @@ static void watch(const struct game *g, uint64_t base, const struct settings *s,
         }
         pthread_mutex_lock(&g_mu);
         g_st.fps = fps;
+        g_clock = script_clock(g->pid, base);
         if (sec >= DRAWING_SECONDS && (fps > 0 || sec >= PROVEN_SECONDS)) {
             if (base && !gate_tried) {
                 gate_tried = 1;
@@ -369,6 +444,7 @@ static void watch(const struct game *g, uint64_t base, const struct settings *s,
             save();
             logmsg("launch proven after %d s", sec);
         }
+        extras(g, base, s, sec);
         /* a tool forced the game to 120 Hz, where "every refresh" is more
          * than 60: hold every frame for two refreshes */
         fast = fps > 63 ? fast + 1 : 0;
@@ -439,6 +515,7 @@ int main(void) {
         notify("the PS5 stopped while 120 Hz was being set up, so it's back to 60 FPS.");
     }
     failed_launch(); /* only if the console went down during the last one */
+    failed_extras(NULL);
     save();
     stats_start();
     if (pthread_create(&th, NULL, menu_thread, NULL))
@@ -491,10 +568,12 @@ int main(void) {
         pthread_mutex_lock(&g_mu);
         memset(&g_st, 0, sizeof(g_st));
         memset(&g_gate, 0, sizeof(g_gate));
+        memset(&g_script, 0, sizeof(g_script));
         g_menu_ok = 0;
         g_pid = 0;
         logmsg("%s closed", g.title);
         failed_launch();
+        failed_extras(&g_early);
         pthread_mutex_unlock(&g_mu);
     }
 }

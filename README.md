@@ -1,7 +1,7 @@
 # ValentineUnlock
 
-60 FPS, higher resolutions and a 120 Hz mode for **Red Dead Redemption 2 v1.32** (the PS4
-version) on a PS5, with a settings menu and a stats card inside the game.
+60 FPS, 4K checkerboard, a 120 Hz mode and adaptive triggers for **Red Dead Redemption 2
+v1.32** (the PS4 version) on a PS5, with a settings menu and a stats card inside the game.
 
 ![The stats card in RDR2 at 1080p in the 120 Hz mode, showing 117 FPS](docs/stats-card.png)
 
@@ -10,7 +10,10 @@ version) on a PS5, with a settings menu and a stats card inside the game.
 - **60 FPS** at 60 Hz or 120 Hz, with or without HDR and VRR.
 - **120 Hz mode** without the 60 FPS cap: about 100 to 120 FPS at 1080p in testing. It isn't a
   locked 120.
-- **Resolutions**: 4K checkerboard, 1440p, 1620p checkerboard, 1080p, or the game's own.
+- **Resolutions**: 4K checkerboard, 1080p, or the game's own.
+- **Adaptive triggers**: on a DualSense, L2 and R2 feel like the weapon in your hand, for 53
+  weapons. Story mode only.
+- **Quicksave** in the menu: saves where you are, in the autosave slot.
 - **In-game menu** on **R1 + touchpad click**. Settings are saved for the next launch.
 - **Stats card**: FPS, 1% low, frame time and graph, CPU, GPU, memory, power and fan.
 - **No timer**: it waits in the background, so start RDR2 whenever and as often as you like.
@@ -34,27 +37,38 @@ version) on a PS5, with a settings menu and a stats card inside the game.
 ## Settings
 
 **R1 + touchpad click** opens and closes the menu; Circle closes it too. Changes are saved at
-once and used the next time RDR2 starts. Stats turn on and off right away.
+once and used the next time RDR2 starts. Triggers and Stats turn on and off right away.
 
 | Setting | Values |
 |---|---|
 | Frame rate | **60 FPS**, 120 Hz, game default (30) |
-| Resolution | **4K checkerboard**, 1440p native, 1620p checkerboard, 1080p native, game default |
+| Resolution | **4K checkerboard**, 1080p native, game default |
+| Triggers | off, **on** |
 | Stats | **off**, on |
+| Quicksave | press Cross. Not during missions |
 | Safe mode | **off**, 60 FPS only, no patches |
 
-The PS5 may not reach 60 everywhere at the higher resolutions; a lower one helps. If a tool
+The PS5 may not reach 60 everywhere at 4K checkerboard; 1080p helps. If a tool
 forces the game itself to 120 Hz, the 60 FPS mode holds frames for two refreshes to stay at 60.
 
 **If RDR2 closes within 45 seconds of starting**, the next start uses 60 FPS only. If that
 closes too, the one after it isn't patched. Quitting that early yourself counts as well. Set
 Safe mode back to Off in the menu.
 
+**The triggers and Quicksave** start 45 seconds after RDR2 does. If RDR2 closes within the
+minute after that twice in a row, or the PS5 goes down, the triggers are turned off.
+
+**Quicksave** asks the game for an autosave, so the next autosave replaces it. It isn't a save
+in a slot of its own: keep using the pause menu for those. Close to camp, you load at the camp.
+
 ## Tested on
 
 Firmware 12.70 with CUSA03041, on a PS5 set to HDR, 120 Hz and VRR: 60 FPS, the game's own 30,
-4K checkerboard, 1080p, 120 Hz at 1080p, the menu and the stats card. **Not tried on a
-console yet**: 1440p, 1620p, 120 Hz above 1080p, other firmwares and other title IDs.
+4K checkerboard, 1080p, 120 Hz at 1080p, the triggers, Quicksave, the menu and the stats card.
+120 Hz at 4K checkerboard was only tried briefly. **Not tried on a console yet**: other
+firmwares and other title IDs.
+
+1440p and 1620p checkerboard, in 0.2.2, are gone: the game draws them misaligned.
 
 ## 120 Hz
 
@@ -103,12 +117,12 @@ clang, lld, LLVM tools and Python 3.
 
 ## Tests
 
-`make test` puts the published 1.32 code bytes at their real addresses, patches them
-with the same code the console runs, and executes the result: frame rate, every
-resolution, the input block, the 120 Hz calls and the loop patch. It checks that nothing
-is written when the code is different and that a failed write is undone. The SceShellCore
-change runs on a small imitation of it. The renderer runs on an imitation of the system UI,
-opening and closing both cards, changing scenes and losing the payload.
+`make test` puts the published 1.32 code bytes at their real addresses, patches them with
+the same code the console runs, and executes the result: frame rate, every resolution, the
+input block, the triggers, Quicksave, the 120 Hz calls and the loop patch. It checks that
+nothing is written when the code is different and that a failed write is undone. The
+SceShellCore change runs on a small imitation of it. The renderer runs on an imitation of
+the system UI, opening and closing both cards, changing scenes and losing the payload.
 
 ## Credits
 
@@ -118,6 +132,12 @@ opening and closing both cards, changing scenes and losing the payload.
 - 120 Hz: [nexHEN](https://github.com/ItsJokerZz/nexHEN) (the permission),
   [ps-patch-system](https://github.com/illusionyy/ps-patch-system) (the calls) and
   [ps5-force-120hz](https://github.com/dsancalm/ps5-force-120hz) (finding imports).
+- Adaptive triggers: [rdr2-dualsense](https://github.com/OldKrab/rdr2-dualsense) by OldKrab
+  (how each weapon feels) and [RDR2-PS5-PORT](https://github.com/theghostonline1/RDR2-PS5-PORT)
+  by theghostonline (the 1.32 script functions).
+- Quicksave: Halen84's [script research](https://github.com/Halen84/RDR3-Decompiled-Scripts) and
+  [cowboy-menu](https://github.com/ricardoofnl/cowboy-menu) by ricardoofnl (how the game asks for
+  an autosave, and where 1.32 keeps that).
 - Drawing in the system UI:
   [ps5-dualsense-overlay](https://github.com/erickdavestech/ps5-dualsense-overlay), based on
   [Common FPS for PS5](https://github.com/porhe911/Common-FPS-for-PS5) by porhe911.

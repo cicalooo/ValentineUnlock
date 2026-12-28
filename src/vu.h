@@ -5,7 +5,7 @@
 
 #include "menu_wire.h"
 
-#define VU_VERSION "0.2.2"
+#define VU_VERSION "0.3.0"
 #define VU_DIR "/data/ValentineUnlock"
 
 /* ---- game memory (mem.c on the console, tests/ on the PC) ---- */
@@ -17,13 +17,12 @@ void sleep_ms(unsigned ms);
 void logmsg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* ---- settings and the launch guard (config.c) ---- */
-enum { RES_4K_CB, RES_1440P, RES_1620P_CB, RES_1080P, RES_DEFAULT, RES_COUNT };
+enum { RES_4K_CB, RES_1080P, RES_DEFAULT, RES_COUNT };
 
 struct res_mode {
     const char *key, *label, *help;
     uint32_t w, h; /* frame size; 0 = leave the game alone */
     uint8_t cb;    /* checkerboard: half the width is rendered */
-    uint8_t scale; /* the game's Resolution Scale index, 0 = full */
 };
 extern const struct res_mode RES_MODES[RES_COUNT];
 
@@ -39,12 +38,17 @@ struct settings {
     int pending;       /* a patched launch hasn't proved itself yet */
     int menu_any_game; /* menu test without RDR2 */
     int hz_pending;    /* the 120 Hz permission is being given right now */
+    int extras_pending; /* script.c's code hasn't proved itself in this launch yet */
+    int triggers;      /* adaptive triggers */
 };
 void settings_default(struct settings *s);
 int settings_load(struct settings *s, const char *path);
 int settings_save(const struct settings *s, const char *path);
 /* the patched launch ended before it proved itself; 1 if the level changed */
 int guard_failed(struct settings *s);
+/* the game closed; 1 if that turned the triggers off. early: how often it closed within a
+ * minute of script.c's code going in, NULL if the console went down */
+int extras_failed(struct settings *s, int *early);
 
 /* ---- patches (patch.c) ---- */
 enum patch_rc {
@@ -56,6 +60,9 @@ enum patch_rc {
     P_UNREADABLE, /* the game is still loading, or memory access failed */
     P_FAILED,   /* a write didn't stick; undone */
 };
+/* writes, reads back, tries again; 0 = it's there. 128 bytes at most */
+int write_checked(uint32_t pid, uint64_t addr, const uint8_t *data, uint32_t len,
+                  const char *what);
 int patch_find_base(uint32_t pid, uint64_t *base);
 enum patch_rc patch_resolution(uint32_t pid, uint64_t base, const struct res_mode *m);
 enum patch_rc patch_fps(uint32_t pid, uint64_t base);
@@ -82,6 +89,29 @@ int gate_block(const struct gate *g, int on);
 /* show every frame for n screen refreshes */
 int gate_hold(const struct gate *g, uint32_t n);
 
+/* ---- code on the game's script thread: adaptive triggers, quicksave; the clock
+ * (script.c) ---- */
+enum save_state { SAVE_NONE, SAVE_ASKED, SAVE_WAIT, SAVE_BUSY, SAVE_DONE, SAVE_FAILED,
+                  SAVE_MISSION, SAVE_REFUSED };
+struct script {
+    uint32_t pid;
+    uint64_t base, ctl; /* ctl: 0 = not installed */
+    uint64_t state;     /* the triggers' memory in the game; 0 = they can't be used */
+    uint64_t story;     /* the story scripts' numbers */
+    uint64_t save_by;   /* a save that hasn't started by then is taken back */
+    uint32_t save_frame, saved_at; /* when it is asked for; the game's last save before it */
+    uint32_t weapon;    /* what script_report() said last */
+    int rc, pad;
+};
+int script_install(struct script *x, uint32_t pid, uint64_t base);
+int script_triggers(const struct script *x, int on);
+/* logs the weapon and what the controller answers, when either changes */
+void script_report(struct script *x);
+enum save_state script_save(struct script *x);
+enum save_state script_save_poll(const struct script *x, enum save_state st);
+/* the time in the game, in minutes since midnight; -1 = unknown */
+int script_clock(uint32_t pid, uint64_t base);
+
 /* ---- menu (menu.c) ---- */
 #define BTN_UP 0x10u
 #define BTN_RIGHT 0x20u
@@ -96,6 +126,7 @@ int gate_hold(const struct gate *g, uint32_t n);
 struct menu {
     int open, row;
     int releasing; /* closed, but the closing button is still down */
+    int save;      /* Quicksave was pressed; the caller clears it */
     uint32_t prev;
 };
 /* what the stats card shows; -1 = unknown */
@@ -104,12 +135,14 @@ struct stats {
     int cpu_pct, cpu_c, gpu_c, gpu_mhz, fan_pct, power_w;
     int mem_mb;
     uint8_t bar[VU_BARS];
+    int clock; /* script_clock() */
 };
 struct status {
     int fps;                /* 0 = unknown */
     int launched;           /* RDR2 is running with the settings below */
     struct settings active; /* what this launch was patched with */
     uint32_t w, h;          /* what it renders; 0 = not known yet */
+    enum save_state save;
 };
 /* returns 1 when a setting changed (save it) */
 int menu_input(struct menu *m, uint32_t buttons, struct settings *s);

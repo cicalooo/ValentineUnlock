@@ -96,7 +96,7 @@ def blob(name, binary, nm, out):
     """Code for the game: its bytes, and where each exported function starts."""
     data = open(binary, "rb").read()
     syms = {l.split()[2]: int(l.split()[0], 16) for l in open(nm) if len(l.split()) == 3}
-    assert syms["ctl"] == 0 and len(data) <= 0x400
+    assert syms["ctl"] == 0 and len(data) <= (0x3000 if name == "script" else 0x400)
     with open(out, "w") as f:
         f.write(f"static const unsigned char {name.upper()}_BLOB[] = {{{c_array(data)}}};\n")
         for sym, at in syms.items():

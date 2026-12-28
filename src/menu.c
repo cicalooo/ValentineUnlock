@@ -8,7 +8,7 @@
 
 #include "vu.h"
 
-enum { ROW_FPS, ROW_RES, ROW_STATS, ROW_SAFE, ROW_COUNT };
+enum { ROW_FPS, ROW_RES, ROW_TRIGGERS, ROW_STATS, ROW_SAVE, ROW_SAFE, ROW_COUNT };
 _Static_assert(ROW_COUNT == VU_MENU_ROWS, "the card has room for these rows");
 #define COMBO (BTN_R1 | BTN_TOUCH)
 
@@ -24,6 +24,10 @@ _Static_assert(ROW_COUNT == VU_MENU_ROWS, "the card has room for these rows");
 #define HOT 0xff5c6eu
 
 static const char *const SAFE_LABEL[SAFE_COUNT] = {"Off", "60 FPS only", "No patches"};
+static const char *const SAVE_LABEL[] = {
+    [SAVE_NONE] = "Press Cross", [SAVE_ASKED] = "Saving", [SAVE_WAIT] = "Saving",
+    [SAVE_BUSY] = "Saving",      [SAVE_DONE] = "Saved",   [SAVE_FAILED] = "Failed",
+    [SAVE_MISSION] = "Not in missions", [SAVE_REFUSED] = "Not right now"};
 static const int FPS_VALUES[] = {60, 120, 0};
 #define FPS_COUNT 3
 
@@ -35,6 +39,8 @@ static void change(int row, int step, struct settings *s) {
         s->fps = FPS_VALUES[(i + step + FPS_COUNT) % FPS_COUNT];
     } else if (row == ROW_RES) {
         s->res = (s->res + step + RES_COUNT) % RES_COUNT;
+    } else if (row == ROW_TRIGGERS) {
+        s->triggers = !s->triggers;
     } else if (row == ROW_STATS) {
         s->stats = !s->stats;
     } else {
@@ -66,6 +72,10 @@ int menu_input(struct menu *m, uint32_t b, struct settings *s) {
         m->row = (m->row + ROW_COUNT - 1) % ROW_COUNT;
     if (hit & BTN_DOWN)
         m->row = (m->row + 1) % ROW_COUNT;
+    if (m->row == ROW_SAVE) { /* a button, not a setting */
+        m->save |= (hit & BTN_CROSS) != 0;
+        return 0;
+    }
     step = hit & (BTN_RIGHT | BTN_CROSS) ? 1 : hit & BTN_LEFT ? -1 : 0;
     if (step)
         change(m->row, step, s);
@@ -100,6 +110,7 @@ static void capitals(char *s) {
 
 #define MENU_L 24
 #define MENU_R 680
+#define HELP_Y (89 + 50 * ROW_COUNT)
 
 static void row(struct vu_text *t, int i, int sel, const char *name, const char *value) {
     const int y = 79 + 50 * i, on = strcmp(value, "Off") && strcmp(value, "Game default");
@@ -123,11 +134,17 @@ static void draw_menu(const struct menu *m, const struct settings *s,
     row(t + 2, ROW_FPS, m->row == ROW_FPS, "Frame rate",
         s->fps == 120 ? "120 Hz" : s->fps ? "60 FPS" : "Game default");
     row(t + 4, ROW_RES, m->row == ROW_RES, "Resolution", RES_MODES[s->res].label);
-    row(t + 6, ROW_STATS, m->row == ROW_STATS, "Stats", s->stats ? "On" : "Off");
-    row(t + 8, ROW_SAFE, m->row == ROW_SAFE, "Safe mode", SAFE_LABEL[s->safe]);
+    row(t + 6, ROW_TRIGGERS, m->row == ROW_TRIGGERS, "Triggers", s->triggers ? "On" : "Off");
+    row(t + 8, ROW_STATS, m->row == ROW_STATS, "Stats", s->stats ? "On" : "Off");
+    row(t + 10, ROW_SAVE, m->row == ROW_SAVE, "Quicksave", SAVE_LABEL[st->save]);
+    row(t + 12, ROW_SAFE, m->row == ROW_SAFE, "Safe mode", SAFE_LABEL[s->safe]);
 
     if (m->row == ROW_RES)
         h = RES_MODES[s->res].help;
+    else if (m->row == ROW_TRIGGERS)
+        h = "L2 and R2 feel like the weapon in your hand,\non a DualSense. Changes right away.";
+    else if (m->row == ROW_SAVE)
+        h = "Saves where you are now, in the autosave\nslot. Not during missions.";
     else if (m->row == ROW_STATS)
         h = "FPS, frame times, temperatures and power\nat the top left of the screen.";
     else if (m->row == ROW_SAFE)
@@ -140,13 +157,13 @@ static void draw_menu(const struct menu *m, const struct settings *s,
         h = "The game's own 30 FPS.";
     for (i = 0; h && i < 2; i++, h = nl ? nl + 1 : NULL) {
         nl = strchr(h, '\n');
-        text(&help[i], MENU_L, 289 + 34 * i, 27, MUTED, "%.*s",
+        text(&help[i], MENU_L, HELP_Y + 34 * i, 27, MUTED, "%.*s",
              nl ? (int)(nl - h) : (int)strlen(h), h);
         help[i].bold = 0;
     }
     if (st->launched && (s->fps != st->active.fps || s->res != st->active.res ||
                          s->safe != st->active.safe)) {
-        text(&help[2], MENU_L, 357, 27, WARM, "Saved. Restart RDR2 to use it.");
+        text(&help[2], MENU_L, HELP_Y + 68, 27, WARM, "Saved. Restart RDR2 to use it.");
         help[2].bold = 0;
     }
 }
@@ -171,7 +188,10 @@ static uint32_t level(int v, int warm, int hot) {
 
 static void draw_stats(const struct status *st, const struct stats *v, struct vu_text *t) {
     text(t++, L, 25, 26, CYAN, "RDR2");
-    text(t++, 106, 25, 26, VAL, "PS5 HB");
+    if (v->clock < 0)
+        text(t++, 106, 25, 26, VAL, "PS5 HB");
+    else /* the time in the game */
+        text(t++, 106, 25, 26, VAL, "%02d:%02d", v->clock / 60, v->clock % 60);
     if (st->h) /* checkerboard renders half the width */
         text(t, R, 25, 26, MUTED, "%uP%s", st->h, st->w * 9 < st->h * 16 ? " CB" : "");
     t++->right = 1;

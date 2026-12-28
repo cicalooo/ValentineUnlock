@@ -15,14 +15,17 @@
 #include "dynlib.h"
 #include "gate_ctl.h"
 #include "hz_blob.h"
+#include "script_ctl.h"
 #include "sites120.h"
+#include "trigger_data.h"
 #include "vu.h"
 
 /* the clean code, as the game has it: the tests need the same tables */
 #include "../src/patch.c"
+#include "../src/script.c"
 
 #define BASE 0x400000ull
-#define SPAN 0x9400000ull
+#define SPAN 0x9738000ull
 #define PLT 0x6f5dd60ull  /* where the published call bytes point */
 #define GOT 0x6f70000ull
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __func__, __LINE__, #c); exit(1); } } while (0)
@@ -31,6 +34,7 @@ static uint8_t *at(uint64_t rva) { return (uint8_t *)(BASE + rva); }
 
 /* ---- the console, faked ---- */
 static int g_writes, g_fail_after = -1, g_no_pad;
+static int g_half; /* a failed write leaves half of it */
 static struct { uint64_t addr; uint32_t len; } g_log[64];
 int proc_read(uint32_t pid, uint64_t a, void *out, uint32_t len) {
     (void)pid;
@@ -43,6 +47,8 @@ int proc_write(uint32_t pid, uint64_t a, const void *d, uint32_t len) {
     (void)pid;
     if (g_fail_after >= 0 && g_writes >= g_fail_after && g_writes < g_fail_after + 3) {
         g_writes++;
+        if (g_half)
+            memcpy((void *)a, d, len / 2);
         return -1;
     }
     if (g_writes < 64) {
@@ -68,6 +74,23 @@ static int fake_open(int u, int b, int i, const void *p) { return p == &g_handle
 static int fake_buffers(int h, int s, const void *a, int n, const void *t) { return h == 5 && s == 1 && a == &g_handle && n == 3 && t == &g_rate ? 44 : -9; }
 static int fake_supported(int h, uint32_t m, const void *a, const void *b, const void *c) { return h == 5 && m == 15 && !a && !b && !c ? g_has_120 : -1; }
 static int fake_configure(int h, uint32_t m, const void *a, const void *b, const void *c) { (void)a; (void)b; (void)c; g_asked = h; g_mode = (int)m; return 0; }
+static uint64_t g_now;
+uint64_t now_us(void) { return g_now; }
+
+/* the DualSense: the last effect it was sent */
+static struct { uint8_t mask, pad[7]; struct { uint32_t mode, pad; uint8_t p[48]; } c[2]; } g_fx;
+static int g_sent, g_fx_rc, g_pad_ret;
+static const char *g_no_sym;
+static uint64_t fake_time(void) { return g_now; }
+static int fake_user(int *id) { *id = 7; return 0; }
+static int fake_pad_handle(int user, int type, int i) { CHECK(user == 7 && !type && !i); return g_pad_ret; }
+static int fake_effect(int h, const void *fx) {
+    CHECK(h == g_pad_ret && sizeof(g_fx) == 120);
+    memcpy(&g_fx, fx, sizeof(g_fx));
+    g_sent++;
+    return g_fx_rc;
+}
+
 uint64_t proc_sym(uint32_t pid, const char *lib, const char *name) {
     (void)pid;
     if (!strcmp(lib, "libSceVideoOut.sprx"))
@@ -75,10 +98,19 @@ uint64_t proc_sym(uint32_t pid, const char *lib, const char *name) {
                : !strcmp(name, "sceVideoOutRegisterBuffers")   ? (uint64_t)fake_buffers
                : !strcmp(name, "sceVideoOutIsOutputSupported") ? (uint64_t)fake_supported
                : !strcmp(name, "sceVideoOutConfigureOutput")   ? (uint64_t)fake_configure : 0;
+    if (g_no_sym && !strcmp(name, g_no_sym))
+        return 0;
+    if (!strcmp(lib, "libkernel.sprx"))
+        return !strcmp(name, "sceKernelGetProcessTime") ? (uint64_t)fake_time : 0;
+    if (!strcmp(lib, "libSceUserService.sprx"))
+        return !strcmp(name, "sceUserServiceGetInitialUser") ? (uint64_t)fake_user : 0;
     CHECK(!strcmp(lib, "libScePad.sprx"));
     if (g_no_pad)
         return 0;
-    return !strcmp(name, "scePadReadState") ? (uint64_t)fake_read_state : (uint64_t)fake_read;
+    return !strcmp(name, "scePadReadState")          ? (uint64_t)fake_read_state
+           : !strcmp(name, "scePadRead")             ? (uint64_t)fake_read
+           : !strcmp(name, "scePadGetHandle")        ? (uint64_t)fake_pad_handle
+           : !strcmp(name, "scePadSetTriggerEffect") ? (uint64_t)fake_effect : 0;
 }
 
 /* ---- the kernel's import table of the game ---- */
@@ -98,7 +130,6 @@ int kernel_dynlib_obj(int pid, unsigned h, dynlib_obj_t *o) {
     o->dynsec = KERNEL | (unsigned long)&g_dynsec;
     return 0;
 }
-
 static int g_yields;
 static void fake_yield(void) { g_yields++; }
 
@@ -116,7 +147,6 @@ static void fresh_game(void) {
     CHECK(mmap((void *)BASE, SPAN, PROT_READ | PROT_WRITE | PROT_EXEC,
                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == (void *)BASE);
     memcpy(at(FPS_RVA - 32), FPS_CTX, 64);
-    memcpy(at(SCALE_RVA - 32), SCALE_CTX, 64);
     memcpy(at(SIZE_RVA - 32), SIZE_CTX, 64);
     memcpy(at(SNAP_RVA - 32), SNAP_CTX, 64);
     import(0, (uint64_t)fake_set_rate);
@@ -147,7 +177,7 @@ static void fresh_game(void) {
     *(int *)at(0x91c09f0) = 77; /* the video handle */
     g_writes = 0;
     g_fail_after = -1;
-    g_no_pad = 0;
+    g_no_pad = g_half = 0;
     g_rate = -1;
 }
 
@@ -194,7 +224,14 @@ static void test_fps(void) {
 
 static void test_resolution(void) {
     uint8_t node[0x400];
+    uint64_t base = 0;
     int r;
+    fresh_game();
+    CHECK(!patch_find_base(1, &base) && base == BASE);
+    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1080P]) == P_ON);
+    CHECK(!patch_find_base(1, &base) && base == BASE); /* patched already */
+    at(SIZE_RVA)[-1] ^= 1;
+    CHECK(patch_find_base(1, &base) == -1); /* another version */
     for (r = 0; r < RES_DEFAULT; r++) {
         const struct res_mode *m = &RES_MODES[r];
         fresh_game();
@@ -202,7 +239,6 @@ static void test_resolution(void) {
         CHECK(at(SNAP_RVA)[0] == 0xeb);
         /* caves are written before anything jumps to them */
         CHECK(g_log[0].addr == BASE + SIZE_CAVE);
-        CHECK(!m->scale || g_log[1].addr == BASE + SCALE_CAVE);
 
         /* a 1080p TV, then a 4K one with checkerboard already on */
         for (int tv = 0; tv < 2; tv++) {
@@ -215,17 +251,14 @@ static void test_resolution(void) {
             CHECK(rd(node + 0x1bc) == m->w && rd(node + 0x1c0) == m->h);
             CHECK(node[0xe9] == m->cb && node[0xe8] == 0x5a && node[0xea] == 0x5a);
             CHECK(rd(at(VIDEO_RVA)) == m->w && rd(at(VIDEO_RVA + 4)) == m->h);
-            *(uint32_t *)(node + 0x13c) = 0;
-            run(SCALE_RVA, SCALE_RESUME, node);
-            CHECK(rd(at(INDEX_RVA)) == m->scale && rd(node + 0x13c) == m->scale);
         }
     }
 
     /* twice is the same as once; another mode needs a restart */
     fresh_game();
-    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1440P]) == P_ON);
+    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_4K_CB]) == P_ON);
     r = g_writes;
-    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1440P]) == P_ALREADY);
+    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_4K_CB]) == P_ALREADY);
     CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1080P]) == P_LATE && g_writes == r);
     CHECK(patch_resolution(1, BASE, &RES_MODES[RES_DEFAULT]) == P_OFF && g_writes == r);
 
@@ -240,26 +273,25 @@ static void test_resolution(void) {
     CHECK(patch_resolution(1, BASE, &RES_MODES[0]) == P_MISMATCH && g_writes == 0);
 
     /* a write that fails halfway leaves the original code */
-    for (r = 0; r < 5; r++) {
+    for (r = 0; r < 3; r++) {
         fresh_game();
         g_fail_after = r;
-        CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1620P_CB]) == P_FAILED);
+        CHECK(patch_resolution(1, BASE, &RES_MODES[RES_4K_CB]) == P_FAILED);
         CHECK(!memcmp(at(SNAP_RVA - 32), SNAP_CTX, 64));
         CHECK(!memcmp(at(SIZE_RVA - 32), SIZE_CTX, 64));
-        CHECK(!memcmp(at(SCALE_RVA - 32), SCALE_CTX, 64));
     }
 }
 
 static void test_size_check(void) {
-    uint32_t w, h, cb[6] = {1920, 2160, 1440, 1620, 3840, 2160},
-             full[6] = {2560, 1440, 2560, 1440, 2560, 1440};
+    uint32_t w, h, cb[6] = {1920, 2160, 1920, 2160, 3840, 2160},
+             full[6] = {1920, 1080, 1920, 1080, 1920, 1080};
     fresh_game();
     CHECK(patch_check_size(1, BASE, &RES_MODES[0], &w, &h) == 0);
     memcpy(at(SIZES_RVA), cb, 24);
-    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_1620P_CB], &w, &h) == 1 && w == 1440);
-    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_1440P], &w, &h) == -1);
+    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_4K_CB], &w, &h) == 1 && w == 1920 && h == 2160);
+    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_1080P], &w, &h) == -1);
     memcpy(at(SIZES_RVA), full, 24);
-    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_1440P], &w, &h) == 1);
+    CHECK(patch_check_size(1, BASE, &RES_MODES[RES_1080P], &w, &h) == 1);
 }
 
 static void test_gate(void) {
@@ -267,7 +299,7 @@ static void test_gate(void) {
     struct gate g;
     int (*state)(int, uint8_t *), (*many)(int, uint8_t *, int);
     fresh_game();
-    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1620P_CB]) == P_ON); /* they coexist */
+    CHECK(patch_resolution(1, BASE, &RES_MODES[RES_4K_CB]) == P_ON); /* they coexist */
     CHECK(!gate_install(&g, 1, BASE));
     /* call through the game's import table, as the game does */
     state = *(int (**)(int, uint8_t *))(GOT + (8 - 3) * 8);
@@ -312,7 +344,7 @@ static void test_120hz(void) {
     int lazy;
     for (lazy = 0; lazy < 2; lazy++) {
         fresh_game();
-        CHECK(patch_resolution(1, BASE, &RES_MODES[RES_1620P_CB]) == P_ON); /* they coexist */
+        CHECK(patch_resolution(1, BASE, &RES_MODES[RES_4K_CB]) == P_ON); /* they coexist */
         if (lazy) /* not used yet: the slots lead back to their stubs */
             for (int i = 0; i < 2; i++)
                 slot[i] = PLT + (uint64_t)(5 + i) * 16 + 6;
@@ -382,6 +414,453 @@ static void test_120fps(void) {
 }
 
 /* ---- a small SceShellCore: two functions read ATTRIBUTE3, one keeps it ---- */
+/* ---- the game's script functions: the call is where 1.32 has it, the rest is
+ * just enough to run ---- */
+#define CATTLEMAN 0x169f59f7u
+#define STORY 0x9500000u /* the scripts' shared numbers: 8 bytes each */
+static int g_ped, g_online;
+static uint32_t *story(int i) { return (uint32_t *)at(STORY + (uint32_t)i * 8); }
+static int fake_player(void *info) { return info == &g_ped ? g_ped : -1; }
+struct native { int *ret; uint32_t argc, pad; const void *args; };
+static void fake_online(struct native *c) { *c->ret = g_online; }
+
+/* what the triggers ask the game */
+static struct { uint32_t weapon; int rounds, shooting, ready, control, paused, faded, loading; } g_hand;
+static const uint64_t *args(const struct native *c, uint32_t n) { CHECK(c->argc == n); return c->args; }
+static void fake_player_id(struct native *c) { args(c, 0); *c->ret = 3; }
+static void fake_control(struct native *c) { CHECK(args(c, 1)[0] == 3); *c->ret = g_hand.control; }
+static void fake_paused(struct native *c) { args(c, 0); *c->ret = g_hand.paused; }
+static void fake_faded(struct native *c) { args(c, 0); *c->ret = g_hand.faded; }
+static void fake_loading(struct native *c) { args(c, 0); *c->ret = g_hand.loading; }
+static int g_looked;
+static void fake_weapon(struct native *c) {
+    const uint64_t *a = args(c, 5);
+    g_looked++;
+    CHECK(a[0] == (uint64_t)g_ped && a[2] == 1 && !a[3] && !a[4]);
+    *(uint32_t *)a[1] = g_hand.weapon;
+    *c->ret = g_hand.weapon != 0;
+}
+static void fake_ammo(struct native *c) {
+    const uint64_t *a = args(c, 3);
+    CHECK(a[0] == (uint64_t)g_ped && a[2] == g_hand.weapon);
+    *(int *)a[1] = g_hand.rounds;
+    *c->ret = g_hand.rounds >= 0;
+}
+static void fake_shooting(struct native *c) { CHECK(args(c, 1)[0] == (uint64_t)g_ped); *c->ret = g_hand.shooting; }
+static void fake_ready(struct native *c) { CHECK(args(c, 1)[0] == (uint64_t)g_ped); *c->ret = g_hand.ready; }
+static void (*const FAKE_NATIVE[N_COUNT])(struct native *) = {
+    [N_PLAYER_ID] = fake_player_id, [N_CONTROL] = fake_control, [N_PAUSED] = fake_paused,
+    [N_FADED] = fake_faded,         [N_LOADING] = fake_loading, [N_WEAPON] = fake_weapon,
+    [N_AMMO] = fake_ammo,           [N_SHOOTING] = fake_shooting, [N_READY] = fake_ready};
+
+static void jump_to(uint64_t rva, uint64_t fn) { /* mov rax, fn; jmp rax */
+    memcpy(at(rva), "\x48\xb8", 2);
+    memcpy(at(rva + 2), &fn, 8);
+    memcpy(at(rva + 10), "\xff\xe0", 2);
+}
+
+/* the game lists its script functions: mov rcx, hash; lea rdx, [function]. For some
+ * it is mov r13, hash; ...; lea rcx, [function] */
+static uint32_t list_at(int i) { return 0x1d0fff0 + (uint32_t)i * 0x40; } /* one across two reads */
+static void list_native(int i, uint32_t rva) {
+    const int other = i == N_AMMO, lea = other ? 30 : 10;
+    const int32_t rel = (int32_t)(rva - (list_at(i) + (uint32_t)lea + 7));
+    memcpy(at(list_at(i)), other ? "\x49\xbd" : "\x48\xb9", 2);
+    memcpy(at(list_at(i) + 2), &NATIVES[i].hash, 8);
+    memcpy(at(list_at(i) + (uint32_t)lea), other ? "\x48\x8d\x0d" : "\x48\x8d\x15", 3);
+    memcpy(at(list_at(i) + (uint32_t)lea + 3), &rel, 4);
+}
+
+static void script_game(void) {
+    const uint64_t info = (uint64_t)&g_ped;
+    const int32_t rel = 0x5f02a80 - (CALL_RVA + 5);
+    size_t i;
+    fresh_game();
+    memcpy(at(PLAYER_RVA), "\x53\x48\x89\xfb\x48\xbf", 6); /* push rbx; mov rbx,rdi; mov rdi,info */
+    memcpy(at(PLAYER_RVA + 6), &info, 8);
+    memset(at(PLAYER_RVA + 14), 0x90, CALL_RVA - PLAYER_RVA - 14);
+    *at(CALL_RVA) = 0xe8;
+    memcpy(at(CALL_RVA + 1), &rel, 4);
+    memcpy(at(CALL_RVA + 5), "\x48\x8b\x0b\x89\x01\x5b\xc3", 7); /* *ret = eax */
+    jump_to(0x5f02a80, (uint64_t)fake_player);
+    jump_to(ONLINE_RVA, (uint64_t)fake_online);
+    for (i = 0; i < N_COUNT; i++) {
+        jump_to(NATIVES[i].rva, (uint64_t)FAKE_NATIVE[i]);
+        list_native((int)i, NATIVES[i].rva);
+    }
+    g_hand = (typeof(g_hand)){.weapon = CATTLEMAN, .rounds = 6, .ready = 1, .control = 1};
+    g_no_sym = NULL;
+    g_sent = g_fx_rc = 0;
+    g_pad_ret = 0; /* a handle can be 0 */
+    memset(&g_fx, 0, sizeof(g_fx));
+    memset(g_pad_in, 0, sizeof(g_pad_in));
+    for (i = 0; i < KNOWN_COUNT; i++)
+        KNOWN[i].sum = sum32(at(KNOWN[i].rva), KNOWN[i].len);
+    *(uint32_t *)at(FRAME_RVA) = 1000;
+    *(int *)at(SAVE_STATE_RVA) = 0;
+    *at(MISSION_RVA) = 0;
+    g_ped = 1234;
+    g_online = 0;
+    *(uint64_t *)at(STORY_RVA) = BASE + STORY;
+    *at(STORY_LOADED_RVA) = 1;
+    *story(2) = 4; /* the game has autosaved before */
+    *story(6) = 777000;
+    *story(79) = 0x0d7114c9; /* Arthur */
+    g_now = 1000000;
+}
+
+static int player_ped(void) { /* the game's scripts ask who the player is */
+    int out = 0;
+    struct native c = {&out, 0, 0, NULL};
+    ((void (*)(struct native *))at(PLAYER_RVA))(&c);
+    return out;
+}
+
+static void test_script(void) {
+    struct script x;
+    uint8_t before[8];
+    uint32_t i;
+
+    script_game();
+    CHECK(player_ped() == 1234); /* the fake itself */
+    CHECK(!script_install(&x, 1, BASE) && player_ped() == 1234);
+    g_ped = 0;
+    CHECK(player_ped() == 0);
+
+    /* one other byte in any of the functions: nothing is written */
+    for (i = 0; i < KNOWN_COUNT; i++) {
+        script_game();
+        *at(KNOWN[i].rva + KNOWN[i].len - 1) ^= 1;
+        CHECK(script_install(&x, 1, BASE) == -1 && !x.ctl && !g_writes);
+    }
+    script_game(); /* someone else's code where ours goes */
+    *at(SCRIPT_BLOB_RVA + 5) = 1;
+    CHECK(script_install(&x, 1, BASE) == -1 && !x.ctl && !g_writes);
+    script_game(); /* the call can't be changed: the game stays as it was */
+    memcpy(before, at(CALL_RVA), 8);
+    g_fail_after = g_half = 1;
+    CHECK(script_install(&x, 1, BASE) == -1 && !x.ctl && !memcmp(before, at(CALL_RVA), 8));
+    CHECK(player_ped() == 1234);
+    CHECK(script_save(&x) == SAVE_FAILED); /* not installed */
+
+    script_game(); /* the clock is read from outside */
+    *(int *)at(HOURS_RVA) = 14;
+    *(int *)at(HOURS_RVA + 4) = 5;
+    CHECK(script_clock(1, BASE) == 14 * 60 + 5 && !g_writes);
+    *(int *)at(HOURS_RVA + 4) = 60;
+    CHECK(script_clock(1, BASE) == -1 && script_clock(1, 0) == -1);
+}
+
+/* asks for a save and lets the frame come in which the game's script is told */
+static enum save_state ask_save(struct script *x) {
+    const enum save_state st = script_save(x);
+    CHECK(st == SAVE_WAIT && player_ped() == 1234 && *story(2) == 4);
+    CHECK(script_save_poll(x, st) == SAVE_WAIT); /* not yet */
+    *(uint32_t *)at(FRAME_RVA) += SAVE_DELAY;
+    CHECK(player_ped() == 1234 && player_ped() == 1234 && *story(2) == 5);
+    CHECK(script_save_poll(x, st) == SAVE_WAIT);
+    return st;
+}
+
+static void test_save(void) {
+    struct script x;
+    enum save_state st;
+    uint32_t before[128];
+    script_game();
+    CHECK(!script_install(&x, 1, BASE));
+    memcpy(before, story(0), sizeof(before));
+    st = ask_save(&x);
+    before[4] = 5; /* one bit of one number is all that changed */
+    CHECK(!memcmp(before, story(0), sizeof(before)));
+    *story(2) = 6; /* the script has started: not asked again in the same frame */
+    CHECK(player_ped() == 1234 && *story(2) == 6);
+    CHECK((st = script_save_poll(&x, st)) == SAVE_BUSY && script_save_poll(&x, st) == SAVE_BUSY);
+    *(uint32_t *)at(FRAME_RVA) += 100;
+    *story(2) = 4;
+    *story(6) = 780000; /* when it last saved */
+    CHECK((st = script_save_poll(&x, st)) == SAVE_DONE && script_save_poll(&x, st) == SAVE_DONE);
+    CHECK(player_ped() == 1234 && *story(2) == 4); /* once */
+
+    st = ask_save(&x); /* the file couldn't be written */
+    *story(2) = 4;
+    *story(6) = 790000;
+    *(int *)at(SAVE_STATE_RVA) = 2;
+    *(uint32_t *)at(FRAME_RVA) += 5;
+    CHECK(script_save_poll(&x, st) == SAVE_FAILED);
+    *(int *)at(SAVE_STATE_RVA) = 0;
+
+    st = ask_save(&x); /* the script says no: a cutscene, a shop */
+    *story(2) = 0;
+    *(uint32_t *)at(FRAME_RVA) += 5;
+    CHECK(script_save_poll(&x, st) == SAVE_REFUSED);
+    *story(2) = 4;
+
+    st = ask_save(&x); /* it waits too long: taken back, or it would save out of the blue */
+    *(uint32_t *)at(FRAME_RVA) += 5;
+    g_now += 9000000;
+    CHECK(script_save_poll(&x, st) == SAVE_WAIT);
+    g_now += 2000000;
+    CHECK(script_save_poll(&x, st) == SAVE_REFUSED && *story(2) == 4);
+    st = script_save(&x); /* the same if the frame never comes */
+    g_now += 11000000;
+    CHECK(script_save_poll(&x, st) == SAVE_REFUSED);
+    *(uint32_t *)at(FRAME_RVA) += SAVE_DELAY;
+    CHECK(player_ped() == 1234 && *story(2) == 4);
+
+    script_save(&x); /* online, or nobody there: nothing is asked */
+    *(uint32_t *)at(FRAME_RVA) += SAVE_DELAY;
+    g_online = 1;
+    CHECK(player_ped() == 1234 && *story(2) == 4);
+    g_online = g_ped = 0;
+    CHECK(player_ped() == 0 && *story(2) == 4);
+    g_ped = 1234;
+    *at(MISSION_RVA) = 1;
+    CHECK(script_save(&x) == SAVE_MISSION);
+    *at(MISSION_RVA) = 0;
+
+    *story(79) = 0x00b69710; /* John */
+    CHECK(script_save(&x) == SAVE_WAIT);
+    g_writes = 0; /* not the story's numbers: hands off */
+    *story(79) = 0x1234;
+    CHECK(script_save(&x) == SAVE_FAILED);
+    *story(79) = 0x00b69710;
+    *at(STORY_LOADED_RVA) = 0;
+    CHECK(script_save(&x) == SAVE_FAILED);
+    *at(STORY_LOADED_RVA) = 1;
+    *(uint64_t *)at(STORY_RVA) = 0;
+    CHECK(script_save(&x) == SAVE_FAILED && !g_writes);
+}
+
+/* ---- the triggers ---- */
+enum { L2, R2 };
+enum { FX_OFF, FX_VIBRATION = 3, FX_ZONES = 4 }; /* scePadSetTriggerEffect's */
+
+/* one more frame, `ms` later; the game asks who the player is more than once in it.
+ * Returns which triggers were sent something */
+static int frame(int ms) {
+    const int before = g_sent;
+    g_now += (uint64_t)ms * 1000;
+    *(uint32_t *)at(FRAME_RVA) += 1;
+    g_fx.mask = 0;
+    g_looked = 0;
+    CHECK(player_ped() == g_ped && player_ped() == g_ped && g_sent <= before + 1);
+    CHECK(g_looked <= 1);
+    return g_sent > before ? g_fx.mask : 0;
+}
+static int is(int side, uint32_t mode, const uint8_t *p, size_t n) {
+    return g_fx.c[side].mode == mode && !memcmp(g_fx.c[side].p, p, n);
+}
+static const struct gun *gun_of(uint32_t hash) {
+    size_t i;
+    for (i = 0; i < GUN_COUNT; i++)
+        if (GUNS[i].hash == hash)
+            return &GUNS[i];
+    return NULL;
+}
+static void with_triggers(struct script *x) {
+    script_game();
+    CHECK(!script_install(x, 1, BASE) && x->state && !script_triggers(x, 1));
+}
+
+static void test_trigger_table(void) {
+    size_t i, k;
+    for (i = 0; i < GUN_COUNT; i++) {
+        const struct gun *g = &GUNS[i];
+        CHECK(gun_of(g->hash) == g); /* each only once */
+        for (k = 0; k < 10; k++)
+            CHECK(g->aim[k] <= 8 && g->pull[k] <= 8 && g->work[k] <= 8);
+        for (k = 0; k < 7; k++)
+            CHECK(g->kick[k] <= 8);
+        CHECK(!g->kick[0] || (g->kick_ms && g->kick_hz));
+        CHECK(g->kind != BOW || (g->slack && g->tense > g->slack && g->tense <= 8));
+        CHECK(g->kind != ROPE || (g->slack && g->tense > g->slack && g->tense <= 8));
+    }
+}
+
+static void test_triggers_install(void) {
+    static const char *const syms[] = {"sceKernelGetProcessTime", "sceUserServiceGetInitialUser",
+                                       "scePadGetHandle", "scePadSetTriggerEffect"};
+    struct script x;
+    int i;
+    with_triggers(&x);
+    CHECK(frame(16) == 3 && is(R2, FX_ZONES, gun_of(CATTLEMAN)->pull, 10));
+
+    /* a function that isn't where 1.32 has it, or isn't listed: no triggers, but quicksave */
+    for (i = 0; i < 2 * N_COUNT; i++) {
+        script_game();
+        if (i < N_COUNT)
+            list_native(i, NATIVES[i].rva + 16);
+        else
+            memset(at(list_at(i - N_COUNT)), 0, 40);
+        CHECK(!script_install(&x, 1, BASE) && x.ctl && !x.state && script_triggers(&x, 1));
+        CHECK(!frame(16) && script_save(&x) == SAVE_WAIT);
+    }
+    for (i = 0; i < 4; i++) { /* the same without one of the system's functions */
+        script_game();
+        g_no_sym = syms[i];
+        CHECK(!script_install(&x, 1, BASE) && x.ctl && !x.state && !frame(16));
+    }
+    script_game(); /* or if the game uses the memory */
+    *at(STATE_RVA + sizeof(struct script_state) - 1) = 1;
+    CHECK(!script_install(&x, 1, BASE) && !x.state && !frame(16));
+}
+
+static void test_triggers(void) {
+    const struct gun *g = gun_of(CATTLEMAN);
+    const uint8_t mush[10] = {0, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    int *const away[] = {&g_hand.paused, &g_hand.faded, &g_hand.loading, &g_online};
+    struct script x;
+    uint32_t used;
+    int i;
+
+    script_game(); /* off until asked for */
+    CHECK(!script_install(&x, 1, BASE) && !frame(16) && !g_sent);
+    CHECK(!script_triggers(&x, 1) && frame(16) == 3);
+    CHECK(is(L2, FX_ZONES, g->aim, 10) && is(R2, FX_ZONES, g->pull, 10));
+    CHECK(!frame(16)); /* nothing new: nothing sent */
+    CHECK(frame(1100) == 3); /* once a second, for a controller that was switched off */
+
+    /* the hammer has to be cocked first */
+    g_hand.ready = 0;
+    CHECK(frame(100) == 2 && is(R2, FX_ZONES, g->work, 10));
+    g_hand.ready = 1;
+    CHECK(!frame(16) && frame(50) == 2 && is(R2, FX_ZONES, g->pull, 10)); /* at most 20 a second */
+
+    /* a shot: the kick starts at once, dies down and is over */
+    g_hand.shooting = 1;
+    g_hand.rounds = 5;
+    CHECK(frame(1) == 2 && is(R2, FX_VIBRATION, (uint8_t[]){0, 8, 40}, 3));
+    CHECK(!frame(1));
+    CHECK(frame(16) == 2 && is(R2, FX_VIBRATION, (uint8_t[]){0, 7, 40}, 3));
+    g_hand.shooting = 0;
+    CHECK(frame(16) == 2 && is(R2, FX_VIBRATION, (uint8_t[]){0, 4, 40}, 3));
+    CHECK(frame(16) == 2 && is(R2, FX_VIBRATION, (uint8_t[]){0, 2, 40}, 3));
+    CHECK(frame(16) == 2 && is(R2, FX_ZONES, g->pull, 10));
+    g_hand.shooting = 1; /* the next one while the game still calls the last one a shot */
+    CHECK(frame(100) == 2 && frame(16) == 2 && g_fx.c[R2].p[1] == 7);
+    g_hand.rounds = 4;
+    CHECK(frame(5) == 2 && is(R2, FX_VIBRATION, (uint8_t[]){0, 8, 40}, 3));
+    g_hand.shooting = 0;
+    frame(500);
+    g_hand.rounds = 6; /* reloading isn't shooting */
+    CHECK(frame(100) != 2 || g_fx.c[R2].mode != FX_VIBRATION);
+
+    /* empty: a hammer still falls, a pistol's slide is back */
+    g_hand.rounds = 0;
+    g_hand.ready = 0;
+    frame(500);
+    CHECK(frame(1100) == 3 && is(R2, FX_ZONES, g->pull, 10));
+    g_hand.weapon = 0x657065d6; /* Semi-Automatic Pistol */
+    CHECK(gun_of(g_hand.weapon)->dead && frame(100) == 2 && is(R2, FX_ZONES, mush, 10));
+    g_hand.rounds = 8; /* nothing to cock on it */
+    CHECK(frame(100) == 2 && is(R2, FX_ZONES, gun_of(g_hand.weapon)->pull, 10));
+    g_hand.ready = 1;
+
+    /* another gun with fewer rounds isn't a shot, even right after one */
+    g_hand.shooting = 1;
+    CHECK(frame(100) == 2 && g_fx.c[R2].mode == FX_VIBRATION);
+    g_hand.weapon = CATTLEMAN;
+    g_hand.rounds = 2;
+    CHECK(frame(10) == 2 && is(R2, FX_ZONES, g->pull, 10));
+    g_hand.shooting = 0;
+
+    /* menus, cutscenes, loading, online: both let go at once, and come back after */
+    for (i = 0; i < 4; i++) {
+        *away[i] = 1;
+        CHECK(frame(1) == 3 && !g_fx.c[L2].mode && !g_fx.c[R2].mode && !frame(2000));
+        *away[i] = 0;
+        CHECK(frame(100) == 3 && g_fx.c[R2].mode == FX_ZONES);
+    }
+    g_hand.control = 0;
+    CHECK(frame(1) == 3 && !g_fx.c[R2].mode);
+    g_hand.control = 1;
+    CHECK(frame(100) == 3);
+    g_ped = 0;
+    CHECK(frame(1) == 3 && !g_fx.c[R2].mode);
+    g_ped = 1234;
+    CHECK(frame(100) == 3);
+    g_hand.weapon = 0xa2719263; /* fists */
+    CHECK(frame(1) == 3 && !g_fx.c[L2].mode && !g_fx.c[R2].mode);
+    g_hand.weapon = 0;
+    CHECK(!frame(100));
+    g_hand.weapon = CATTLEMAN;
+    CHECK(frame(100) == 3);
+    CHECK(!script_triggers(&x, 0) && frame(1) == 3 && !g_fx.c[L2].mode && !g_fx.c[R2].mode); /* off */
+    used = (uint32_t)g_sent;
+    CHECK(!frame(5000) && g_sent == (int)used && player_ped() == 1234);
+}
+
+static void test_triggers_draw(void) {
+    struct script x;
+    uint8_t want[10];
+    int i, step, last = 0;
+    with_triggers(&x);
+    g_hand.weapon = 0x88a8505c; /* the bow: heavier the longer R2 is held */
+    CHECK(gun_of(g_hand.weapon)->kind == BOW && frame(16) == 3);
+    memset(want, gun_of(g_hand.weapon)->slack, 10);
+    want[0] = 0;
+    CHECK(is(R2, FX_ZONES, want, 10));
+    g_pad_in[0][9] = 255;
+    for (i = 0; i < 100; i++) {
+        frame(16);
+        step = g_fx.c[R2].p[9];
+        CHECK(!(g_fx.mask & 2) || (step >= last && step <= 8));
+        last = g_fx.mask & 2 ? step : last;
+    }
+    CHECK(last == 8);
+    g_pad_in[0][9] = 0; /* let go */
+    CHECK(frame(100) & 2 && is(R2, FX_ZONES, want, 10));
+    g_pad_in[0][9] = 255; /* the next arrow starts light again */
+    frame(100);
+    CHECK(frame(400) & 2 && g_fx.c[R2].p[9] > want[9] && g_fx.c[R2].p[9] < 8);
+    g_pad_in[0][9] = 0;
+    frame(100);
+
+    g_hand.weapon = 0x7a8a724a; /* the lasso: thrown, then it pulls */
+    CHECK(gun_of(g_hand.weapon)->kind == ROPE && frame(100) & 2);
+    CHECK(is(R2, FX_ZONES, gun_of(g_hand.weapon)->pull, 10));
+    g_pad_in[0][9] = 255;
+    frame(100);
+    CHECK(frame(2000) & 2 && g_fx.c[R2].p[9] == gun_of(g_hand.weapon)->tense);
+
+    for (i = 0; i < (int)GUN_COUNT && GUNS[i].kind != AUTO;) /* the Gatling: one steady rattle */
+        i++;
+    g_hand.weapon = GUNS[i].hash;
+    g_hand.rounds = 200;
+    g_hand.ready = 1;
+    frame(100);
+    g_hand.shooting = 1;
+    CHECK(frame(100) & 2 && g_fx.c[R2].mode == FX_VIBRATION && g_fx.c[R2].p[2] == GUNS[i].kick_hz);
+    for (step = 0; step < 50; step++) {
+        g_hand.rounds -= step % 9 == 0;
+        frame(16);
+        CHECK(!(g_fx.mask & 2) || g_fx.c[R2].mode == FX_VIBRATION);
+    }
+    g_hand.shooting = 0;
+    CHECK(frame(300) & 2 && is(R2, FX_ZONES, GUNS[i].pull, 10));
+}
+
+static void test_triggers_pad(void) {
+    struct script x;
+    int before;
+    with_triggers(&x);
+    g_pad_ret = -1; /* no controller yet */
+    CHECK(!frame(16) && !frame(16));
+    g_pad_ret = 5;
+    CHECK(!frame(16) && frame(1000) == 3); /* asked again a second later */
+    g_fx_rc = -1; /* it refuses: again a second later, not every frame */
+    g_hand.ready = 0;
+    CHECK(frame(100) == 2);
+    before = g_sent;
+    CHECK(!frame(16) && !frame(500) && g_sent == before);
+    g_fx_rc = 0;
+    CHECK(frame(1000) == 3 && is(R2, FX_ZONES, gun_of(CATTLEMAN)->work, 10) && !frame(16));
+    g_fx_rc = -1; /* letting go has to get through too */
+    CHECK(!script_triggers(&x, 0) && frame(16) == 3 && !frame(16));
+    g_fx_rc = 0;
+    CHECK(frame(1000) == 3 && !g_fx.c[R2].mode && !frame(2000));
+}
+
 static uint8_t *g_sc;
 static int g_attached, g_sc_writes, g_sc_fail = -1;
 int proc_pid(const char *n) { CHECK(!strcmp(n, "SceShellCore")); return 42; }
@@ -533,9 +1012,11 @@ static void test_settings(void) {
     struct settings s, t;
     CHECK(mkdtemp(dir));
     snprintf(path, sizeof(path), "%s/settings.txt", dir);
-    CHECK(settings_load(&s, path) == -1 && s.fps == 60 && s.res == RES_4K_CB && !s.safe && !s.stats);
-    s = (struct settings){120, RES_1440P, 1, SAFE_FPS_ONLY, 1, 1, 1};
+    CHECK(settings_load(&s, path) == -1 && s.fps == 60 && s.res == RES_4K_CB && !s.safe && !s.stats && s.triggers);
+    s = (struct settings){120, RES_1080P, 1, SAFE_FPS_ONLY, 1, 1, 1, 1, 1};
     CHECK(!settings_save(&s, path) && !settings_load(&t, path) && !memcmp(&s, &t, sizeof(s)));
+    s.triggers = 0; /* turned off stays off */
+    CHECK(!settings_save(&s, path) && !settings_load(&t, path) && !t.triggers);
     FILE *f = fopen(path, "w"); /* edited by hand, badly */
     fputs("fps=144\r\nresolution=8k\nsafe_mode=9\nnonsense\n=\nresolution=1080p\r\n", f);
     fclose(f);
@@ -543,7 +1024,8 @@ static void test_settings(void) {
     f = fopen(path, "w"); /* 0.1.0's file */
     fputs("fps60=0\nresolution=1440p\n", f);
     fclose(f);
-    CHECK(!settings_load(&t, path) && !t.fps && t.res == RES_1440P);
+    CHECK(!settings_load(&t, path) && !t.fps && t.res == RES_4K_CB); /* a mode that is gone */
+    CHECK(t.triggers); /* it had none yet */
     unlink(path);
     rmdir(dir);
 
@@ -564,6 +1046,19 @@ static void test_settings(void) {
     s.res = RES_DEFAULT; /* 60 FPS was all there was */
     s.pending = 1;
     CHECK(guard_failed(&s) && s.safe == SAFE_NOTHING);
+
+    int early = 0;
+    settings_default(&s);
+    CHECK(!extras_failed(&s, &early) && s.triggers && !early); /* closed later on */
+    s.extras_pending = 1; /* closed within the minute: the player may have quit */
+    CHECK(!extras_failed(&s, &early) && s.triggers && !s.extras_pending);
+    s.extras_pending = 1; /* twice in a row */
+    CHECK(extras_failed(&s, &early) && !s.triggers && !s.extras_pending);
+    s.extras_pending = 1; /* they were off: it was quicksave, nothing to tell */
+    CHECK(!extras_failed(&s, &early) && !s.extras_pending);
+    settings_default(&s);
+    s.extras_pending = 1; /* the console went down: no second chance */
+    CHECK(extras_failed(&s, NULL) && !s.triggers && !s.extras_pending);
 }
 
 static void test_menu(void) {
@@ -583,7 +1078,7 @@ static void test_menu(void) {
     CHECK(m.open);
     menu_input(&m, 0, &s);
     menu_input(&m, BTN_DOWN, &s);
-    CHECK(menu_input(&m, BTN_DOWN | BTN_RIGHT, &s) && s.res == RES_1440P);
+    CHECK(menu_input(&m, BTN_DOWN | BTN_RIGHT, &s) && s.res == RES_1080P);
     CHECK(!menu_input(&m, BTN_RIGHT, &s)); /* no repeat while held */
     menu_input(&m, 0, &s);
     CHECK(menu_input(&m, BTN_LEFT, &s) && s.res == RES_4K_CB);
@@ -606,13 +1101,14 @@ static void test_menu(void) {
     for (m.row = 0; m.row < VU_MENU_ROWS; m.row++)
         for (int r = 0; r < RES_COUNT; r++)
             for (int f = 0; f <= 120; f += 60) {
+                st.save = r + 1 + f / 60 * 2; /* every SAVE_* but the first */
                 s.res = r;
                 s.fps = f;
                 s.safe = r % SAFE_COUNT;
                 menu_render(&m, &s, &st, NULL, &o);
                 for (int i = 0; i < VU_MENU_TEXTS; i++)
                     CHECK(strlen(o.menu_text[i].s) * o.menu_text[i].size * 0.52 <= 656);
-                for (int i = 2; i < 10; i += 2)
+                for (int i = 2; i < 2 + 2 * VU_MENU_ROWS; i += 2)
                     CHECK((strlen(o.menu_text[i].s) + strlen(o.menu_text[i + 1].s)) * 30 * 0.75 < 656);
             }
     m.row = 0;
@@ -626,17 +1122,41 @@ static void test_menu(void) {
     menu_input(&m, 0, &s);
     CHECK(menu_input(&m, BTN_LEFT, &s) && s.fps == 120);
 
-    struct stats v = {120, 98, 83, 54, 65, 70, 2230, 40, 192, 13400, {7}};
+    s = st.active;
+    m.row = 2; /* the triggers change right away */
+    menu_input(&m, 0, &s);
+    CHECK(menu_input(&m, BTN_RIGHT, &s) && !s.triggers);
+    menu_input(&m, 0, &s);
+    CHECK(menu_input(&m, BTN_RIGHT, &s) && s.triggers);
+    menu_render(&m, &s, &st, NULL, &o);
+    CHECK(!strcmp(o.menu_text[6].s, "TRIGGERS") && !strcmp(o.menu_text[7].s, "ON"));
+    CHECK(!o.menu_text[VU_MENU_TEXTS - 1].s[0]);
+    /* quicksave is a button, not a setting: only Cross, and nothing to store */
+    m.row = 4;
+    st.save = SAVE_NONE;
+    menu_input(&m, 0, &s);
+    CHECK(!menu_input(&m, BTN_RIGHT, &s) && !m.save);
+    menu_input(&m, 0, &s);
+    CHECK(!menu_input(&m, BTN_CROSS, &s) && m.save);
+    menu_render(&m, &s, &st, NULL, &o);
+    CHECK(!strcmp(o.menu_text[10].s, "QUICKSAVE") && !strcmp(o.menu_text[11].s, "PRESS CROSS"));
+    st.save = SAVE_MISSION;
+    menu_render(&m, &s, &st, NULL, &o);
+    CHECK(!strcmp(o.menu_text[11].s, "NOT IN MISSIONS"));
+
+    struct stats v = {120, 98, 83, 54, 65, 70, 2230, 40, 192, 13400, {7}, 14 * 60 + 5};
     st.w = 1920;
     st.h = 2160;
     menu_render(&m, &s, &st, &v, &o);
     CHECK(o.stats && o.bar[0] == 7 && !strcmp(o.stats_text[2].s, "2160P CB"));
+    CHECK(!strcmp(o.stats_text[1].s, "14:05"));
     CHECK(!strcmp(o.stats_text[4].s, "120") && !strcmp(o.stats_text[8].s, "8.3MS"));
     CHECK(!strcmp(o.stats_text[13].s, "2.23GHZ") && !strcmp(o.stats_text[16].s, "13.0/16G"));
     CHECK(!strcmp(o.stats_text[19].s, "FAN 40%"));
     memset(&v, 0xff, sizeof(v)); /* nothing is known */
     st.w = st.h = 0;
     menu_render(&m, &s, &st, &v, &o);
+    CHECK(!strcmp(o.stats_text[1].s, "PS5 HB"));
     CHECK(!strcmp(o.stats_text[4].s, "--") && !o.stats_text[2].s[0] && !o.stats_text[19].s[0]);
 
     menu_input(&m, 0, &s);
@@ -653,6 +1173,13 @@ int main(void) {
     test_gate();
     test_120hz();
     test_120fps();
+    test_script();
+    test_save();
+    test_trigger_table();
+    test_triggers_install();
+    test_triggers();
+    test_triggers_draw();
+    test_triggers_pad();
     test_shellcore();
     test_frames();
     test_settings();

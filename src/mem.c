@@ -2,6 +2,7 @@
  * armanate/rdr2-60fps-runtime-patcher (GPL-3.0): the write goes through the
  * kernel direct map on firmware that refuses the debug call (>= 8.40).
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,22 +20,42 @@
 
 int sceKernelGetAppInfo(pid_t pid, void *info);
 
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+void proc_lock(void) {
+    pthread_mutex_lock(&g_mu);
+}
+void proc_unlock(void) {
+    pthread_mutex_unlock(&g_mu);
+}
+
 int proc_read(uint32_t pid, uint64_t addr, void *out, uint32_t len) {
-    return mdbg_copyout((pid_t)pid, (intptr_t)addr, out, len) ? -1 : 0;
+    int rc;
+    proc_lock();
+    rc = mdbg_copyout((pid_t)pid, (intptr_t)addr, out, len);
+    proc_unlock();
+    return rc ? -1 : 0;
 }
 
 int proc_write(uint32_t pid, uint64_t addr, const void *data, uint32_t len) {
+    int rc;
+    proc_lock();
     if ((kernel_get_fw_version() & 0xffff0000u) >= 0x08400000u &&
         ptwalk_write(pid, addr, data, len) == PTWALK_OK)
-        return 0;
-    return mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len) ? -1 : 0;
+        rc = 0;
+    else
+        rc = mdbg_copyin((pid_t)pid, data, (intptr_t)addr, len);
+    proc_unlock();
+    return rc ? -1 : 0;
 }
 
 int proc_base(uint32_t pid, uint64_t *base) {
     uint32_t handle;
-    intptr_t b;
-    if (kernel_dynlib_handle((pid_t)pid, "eboot.bin", &handle) ||
-        (b = kernel_dynlib_mapbase_addr((pid_t)pid, handle)) <= 0)
+    intptr_t b = 0;
+    proc_lock();
+    if (!kernel_dynlib_handle((pid_t)pid, "eboot.bin", &handle))
+        b = kernel_dynlib_mapbase_addr((pid_t)pid, handle);
+    proc_unlock();
+    if (b <= 0)
         return -1;
     *base = (uint64_t)b;
     return 0;
@@ -42,11 +63,12 @@ int proc_base(uint32_t pid, uint64_t *base) {
 
 uint64_t proc_sym(uint32_t pid, const char *lib, const char *name) {
     uint32_t handle;
-    intptr_t a;
-    if (kernel_dynlib_handle((pid_t)pid, lib, &handle) ||
-        (a = kernel_dynlib_dlsym((pid_t)pid, handle, name)) <= 0)
-        return 0;
-    return (uint64_t)a;
+    intptr_t a = 0;
+    proc_lock();
+    if (!kernel_dynlib_handle((pid_t)pid, lib, &handle))
+        a = kernel_dynlib_dlsym((pid_t)pid, handle, name);
+    proc_unlock();
+    return a > 0 ? (uint64_t)a : 0;
 }
 
 void sleep_ms(unsigned ms) {
